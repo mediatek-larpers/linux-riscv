@@ -38,8 +38,8 @@
 #define MTK_UART_MCR_DTR	0x01
 #define MTK_UART_MCR_RTS	0x02
 
-#define MTK_POLL_IDLE_NS	2000000ULL
-#define MTK_POLL_BURST_NS	100000ULL
+#define MTK_POLL_IDLE_NS	10000000ULL
+#define MTK_POLL_BURST_NS	1000000ULL
 #define MTK_POLL_MAX_CHARS	64
 
 struct mtk_poll_port {
@@ -61,6 +61,8 @@ static inline void mtk_write(struct uart_port *port, unsigned int reg, u32 v)
 {
 	writel(v, port->membase + reg);
 }
+
+static void mtk_tx_drain(struct uart_port *port);
 
 static enum hrtimer_restart mtk_poll_rx(struct hrtimer *t)
 {
@@ -92,7 +94,13 @@ static enum hrtimer_restart mtk_poll_rx(struct hrtimer *t)
 				 MTK_UART_LSR_OE, ch, flag);
 		got = true;
 	}
-	tty_flip_buffer_push(&port->state->port);
+	if (got)
+		tty_flip_buffer_push(&port->state->port);
+	if (port->x_char || !kfifo_is_empty(&port->state->port.xmit_fifo)) {
+		mtk_tx_drain(port);
+		if (!kfifo_is_empty(&port->state->port.xmit_fifo))
+			got = true;
+	}
 	uart_port_unlock_irqrestore(port, flags);
 
 	next = ktime_set(0, got ? MTK_POLL_BURST_NS : MTK_POLL_IDLE_NS);
@@ -104,6 +112,7 @@ static void mtk_tx_drain(struct uart_port *port)
 {
 	struct tty_port *tport = &port->state->port;
 	unsigned char c;
+	bool sent = false;
 
 	if (port->x_char) {
 		while (!(mtk_read(port, MTK_UART_LSR) & MTK_UART_LSR_THRE))
@@ -115,13 +124,14 @@ static void mtk_tx_drain(struct uart_port *port)
 	if (uart_tx_stopped(port))
 		return;
 	while (!kfifo_is_empty(&tport->xmit_fifo)) {
-		if (!(mtk_read(port, MTK_UART_LSR) & MTK_UART_LSR_THRE))
-			break;
+		while (!(mtk_read(port, MTK_UART_LSR) & MTK_UART_LSR_THRE))
+			cpu_relax();
 		if (!uart_fifo_get(port, &c))
 			break;
 		mtk_write(port, MTK_UART_THR, c);
+		sent = true;
 	}
-	if (kfifo_len(&tport->xmit_fifo) < WAKEUP_CHARS)
+	if (sent && kfifo_len(&tport->xmit_fifo) < WAKEUP_CHARS)
 		uart_write_wakeup(port);
 }
 
